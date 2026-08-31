@@ -168,8 +168,27 @@ function inject (bot) {
   function postProcessPath (path) {
     for (let i = 0; i < path.length; i++) {
       const curPoint = path[i]
-      if (curPoint.toBreak.length > 0 || curPoint.toPlace.length > 0) break
+      if (curPoint.toBreak.length > 0) break
+      // A node that only opens a door is not a node that changes the ground,
+      // so the path past it is still worth centring. This loop stops at the
+      // first node with work in it because a dig or a placement moves the
+      // floor the nodes after it stand on — a doorway moves nothing. Left
+      // breaking here, every node from the doorway onward kept the raw integer
+      // coordinates the planner emitted, which are the cell's *corner*: the
+      // follower steers at the node it is given and stops dead when
+      // `canStraightLine` cannot reach it, so a body would open the door, walk
+      // into the jamb, and wait to be declared stuck.
+      if (curPoint.toPlace.length > 0 && !curPoint.toPlace.every(p => p.useOne)) break
       const b = bot.blockAt(new Vec3(curPoint.x, curPoint.y, curPoint.z))
+      // A doorway is walked through, never stood on. `getPositionOnTopOf`
+      // below reads the tallest shape in the cell, and an open door has one a
+      // whole block tall — so a node in a doorway that was already open came
+      // out of this loop pointing at the cell *above* the door, which is a
+      // body that walks at a wall until it is declared stuck.
+      if (b && stateMovements.openable && stateMovements.openable.has(b.type)) {
+        centreInDoorway(curPoint, b, i === 0 ? bot.entity.position : path[i - 1])
+        continue
+      }
       if (b && (b.type === waterType || ((b.type === ladderId || b.type === vineId) && i + 1 < path.length && path[i + 1].y < curPoint.y))) {
         curPoint.x = Math.floor(curPoint.x) + 0.5
         curPoint.y = Math.floor(curPoint.y)
@@ -342,6 +361,94 @@ function inject (bot) {
     // otherwise recenter the position
     if (Math.abs(bot.entity.position.x - blockX) > 0.2) { bot.entity.position.x = blockX }
     if (Math.abs(bot.entity.position.z - blockZ) > 0.2) { bot.entity.position.z = blockZ }
+  }
+
+  /**
+   * The lane down an open doorway a body actually fits through.
+   *
+   * An open door is not an empty cell: it still fills 3/16 of it, flat against
+   * one side, and the side depends on the hinge. A 0.6-wide body aimed at the
+   * cell's centre clears that slab by 1/80 of a block — so a tenth of a block
+   * of drift, which is exactly what pressing up against the shut door
+   * produces, walks the body into the panel instead of through the doorway.
+   * Read the free span off the open block's own shapes and aim down the middle
+   * of it: 0.59375 or 0.40625 for a door, 0.5 for a gate, which has no shapes
+   * at all.
+   *
+   * @param {import('prismarine-block').Block} block the open door or gate
+   * @param {'x'|'z'} across the axis the doorway is crossed on
+   * @returns {number} offset within the cell, 0..1
+   */
+  function doorwayLane (block, across) {
+    const lo = across === 'x' ? 0 : 2
+    const hi = lo + 3
+    let min = 0
+    let max = 1
+    for (const shape of (block?.shapes ?? [])) {
+      // Only a slab against one side narrows the lane; one spanning the whole
+      // axis is the door in its other orientation and is not in the way.
+      if (shape[lo] <= 0.001 && shape[hi] < 0.999) min = Math.max(min, shape[hi])
+      else if (shape[hi] >= 0.999 && shape[lo] > 0.001) max = Math.min(max, shape[lo])
+    }
+    return (max - min) >= 0.6 ? (min + max) / 2 : 0.5
+  }
+
+  /**
+   * Put a path node in the doorway's lane, coming from `from`.
+   *
+   * @returns {'x'|'z'} the axis the doorway is crossed on
+   */
+  function centreInDoorway (node, block, from) {
+    const across = Math.floor(from.x) === Math.floor(node.x) ? 'x' : 'z'
+    const lane = doorwayLane(block, across)
+    node.x = Math.floor(node.x) + (across === 'x' ? lane : 0.5)
+    node.y = Math.floor(node.y)
+    node.z = Math.floor(node.z) + (across === 'z' ? lane : 0.5)
+    return across
+  }
+
+  /**
+   * Put the body and the node it is walking to in that lane, once the door has
+   * actually opened.
+   *
+   * `postProcessPath` centres the node when the path is made, but a shut door's
+   * shapes say nothing about which way it swings — so the lane can only be
+   * asked for now, and the body has to be moved into it as well: pressing up
+   * against the shut door is what puts it a tenth of a block off in the first
+   * place. Nudging the body across is what `fullStop` already does, and by no
+   * more than it does.
+   */
+  function lineUpWithDoorway (doorPos, node) {
+    const here = bot.entity.position
+    const door = bot.blockAt(doorPos)
+    const across = centreInDoorway(node, door, here)
+    here[across] = Math.floor(here[across]) + doorwayLane(door, across)
+  }
+
+  /**
+   * Resolve once the block at `pos` reports itself open, or reject.
+   *
+   * A door is opened by an interact packet and reported open by a block change
+   * coming back the other way, so there is a gap of at least one tick between
+   * the two in which the cell is still solid. Polling the client's own world is
+   * what `Movements` reads when it costs the cell, so it is the same question
+   * the plan was made against.
+   */
+  function waitForOpen (pos, timeout = 1000) {
+    return new Promise((resolve, reject) => {
+      const isOpen = () => stateMovements.isOpen(bot.blockAt(pos))
+      if (isOpen()) return resolve()
+      const deadline = performance.now() + timeout
+      const timer = setInterval(() => {
+        if (isOpen()) {
+          clearInterval(timer)
+          resolve()
+        } else if (performance.now() > deadline) {
+          clearInterval(timer)
+          reject(new Error(`door at ${pos} did not open`))
+        }
+      }, 50)
+    })
   }
 
   function moveToEdge (refBlock, edge) {
@@ -518,16 +625,44 @@ function inject (bot) {
         fullStop()
       }
 
-      // Open gates or doors
+      // Open a door or a gate, then walk through it.
+      //
+      // The step is finished when the *world* says the block is open, not when
+      // the interact packet has been written: the planner has already costed
+      // this cell as passable, so walking on a tick early is walking into a
+      // shut door, and the follower's response to a body that will not move is
+      // to replan — which, before this, is where the door got mined.
       if (placingBlock?.useOne) {
         if (!lockUseBlock.tryAcquire()) return
-        bot.activateBlock(bot.blockAt(new Vec3(placingBlock.x, placingBlock.y, placingBlock.z))).then(() => {
+        const doorPos = new Vec3(placingBlock.x, placingBlock.y, placingBlock.z)
+        const door = bot.blockAt(doorPos)
+        const doneOpening = () => {
+          lineUpWithDoorway(doorPos, nextPoint)
           lockUseBlock.release()
-          placingBlock = nextPoint.toPlace.shift()
-        }, err => {
-          console.error(err)
+          placing = false
+          lastNodeTime = performance.now()
+        }
+        if (!door) {
+          // Not a cell we hold any more. Nothing to open and nothing to walk
+          // through: ask for a new path rather than guess.
           lockUseBlock.release()
-        })
+          resetPath('open_error')
+          return
+        }
+        if (stateMovements.isOpen(door)) {
+          // Somebody got there first — this door is already standing open, and
+          // activating it again would shut it.
+          doneOpening()
+          return
+        }
+        bot.lookAt(doorPos.offset(0.5, 0.5, 0.5), true)
+          .then(() => bot.activateBlock(door))
+          .then(() => waitForOpen(doorPos))
+          .then(doneOpening, _err => {
+            lockUseBlock.release()
+            placing = false
+            resetPath('open_error')
+          })
         return
       }
       const block = stateMovements.getScaffoldingItem()

@@ -246,6 +246,10 @@ declare module 'mineflayer-pathfinder' {
 		public infiniteLiquidDropdownDistance: boolean;
 		public digCost: number;
 		public placeCost: number;
+		/**
+		 * Cost of opening one door or gate on the way through it.
+		 */
+		public openCost: number;
  		/**
  		 * Extra cost multiplier for moving through an entity hitbox (besides passable ones).
  		 */
@@ -301,6 +305,8 @@ declare module 'mineflayer-pathfinder' {
 		 */
 		public getNumEntitiesAt(pos: Vec3, dx: number, dy: number, dz: number): number;
 		public getBlock(pos: Vec3, dx: number, dy: number, dz: number): SafeBlock;
+		/** Is this door or gate standing open? */
+		public isOpen(block: Block | null): boolean;
 		public safeToBreak(block: SafeBlock): boolean;
 		public safeOrBreak(block: SafeBlock): number;
 		public getMoveJumpUp(node: Move, dir: XZCoordinates, neighbors: Move[]): void;
